@@ -160,6 +160,18 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
     uint256 public compDiscountBps = 1000; // 10% discount for COMP payers
     mapping(uint256 => uint256) public taskCompRewardPerNode; // 0 = ETH task, >0 = COMP task
 
+    // #5 fix — Per-task COMP escrow accounting so the registry can never pay
+    // out more COMP than a task actually collected (the discount is shared
+    // pro-rata instead of being silently funded from other tasks' escrow).
+    // taskCompEscrow[taskId]: COMP wei actually credited for this task (compPaid,
+    //   measured by balance delta so fee-on-transfer tokens cannot widen the gap).
+    // taskCompPerNode[taskId]: COMP wei each consensus-matching node receives
+    //   (escrow / requiredNodes; the rounding remainder is refunded to the requester).
+    // totalCompEscrow: sum of taskCompEscrow over all unfinished COMP tasks.
+    mapping(uint256 => uint256) public taskCompEscrow;
+    mapping(uint256 => uint256) public taskCompPerNode;
+    uint256 public totalCompEscrow;
+
     // #129/#130 — Optional NFT/SBT minters (set after deployment)
     address public resultNFTContract;
     address public reproducibilitySBTContract;
@@ -323,12 +335,16 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
     }
 
     /**
-     * @notice Submit a task paying the reward pool in COMP tokens at a 10% discount.
-     * @dev #126 — COMP secondary utility.
+     * @notice Submit a task paying the reward pool in COMP tokens at a discount.
+     * @dev #126 — COMP secondary utility. #5 fix — solvency.
      *      rewardPerNode is denominated in COMP wei (18 decimals).
      *      Requester pays (rewardPerNode * requiredNodes) * (10000 - compDiscountBps) / 10000 COMP.
-     *      The discount stays in the contract (withdrawable by owner).
-     *      Nodes receive rewardPerNode COMP each upon consensus.
+     *      The discount is shared pro-rata: each consensus-matching node receives
+     *      compPaid / requiredNodes (≈ rewardPerNode × (10000 − discountBps) / 10000).
+     *      The contract never pays out more COMP than compPaid, so a task can no
+     *      longer drain escrow committed for other tasks.
+     *      The actual credited amount is measured by balance delta, so a
+     *      fee-on-transfer / burn-enabled COMP token cannot create a shortfall.
      */
     function submitTaskWithCOMP(
         bytes32 modelHash,
@@ -348,12 +364,18 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
 
         uint256 totalPool = rewardPerNode * requiredNodes;
         uint256 discount  = totalPool * compDiscountBps / 10000;
-        uint256 compPaid  = totalPool - discount; // requester pays less; discount stays in contract
+        uint256 compPaid  = totalPool - discount; // requester pays less; discount shared pro-rata
 
+        // #5 fix — measure what actually lands in the contract. With a
+        // fee-on-transfer or burn-enabled token, less than compPaid may arrive;
+        // escrow must track the received amount, not the nominal one.
+        uint256 balanceBefore = IERC20(tokenReward).balanceOf(address(this));
         require(
             IERC20(tokenReward).transferFrom(msg.sender, address(this), compPaid),
             "COMP transfer failed"
         );
+        uint256 compReceived = IERC20(tokenReward).balanceOf(address(this)) - balanceBefore;
+        require(compReceived > 0, "No COMP received");
 
         taskCount++;
         uint256 taskId = taskCount;
@@ -376,6 +398,9 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
         });
 
         taskCompRewardPerNode[taskId] = rewardPerNode; // marks this as a COMP task
+        taskCompEscrow[taskId] = compReceived;
+        taskCompPerNode[taskId] = compReceived / requiredNodes;
+        totalCompEscrow += compReceived;
         activeTaskCount++;
 
         emit TaskCreated(taskId, msg.sender, modelHash, rewardPerNode, requiredNodes, consensusType);
@@ -607,16 +632,22 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
             address node = nodesToReward[i];
 
             if (isCompTask) {
-                // #126 — COMP task: pay nodes in COMP, skip ETH multiplier bonus
-                bool sent = IERC20(tokenReward).transfer(node, compRewardPerNode);
+                // #126 — COMP task: pay nodes in COMP, skip ETH multiplier bonus.
+                // #5 fix — pay the discounted per-node share from the task escrow,
+                // capped by what is left, so total payout never exceeds compPaid.
+                uint256 escrow = taskCompEscrow[taskId];
+                uint256 available = escrow > baseDistributed ? escrow - baseDistributed : 0;
+                uint256 compAmount = taskCompPerNode[taskId];
+                if (compAmount > available) compAmount = available;
+                bool sent = compAmount > 0 && IERC20(tokenReward).transfer(node, compAmount);
                 if (sent) {
-                    baseDistributed += compRewardPerNode;
-                    emit COMPRewardDistributed(taskId, node, compRewardPerNode);
-                    emit RewardDistributed(taskId, node, compRewardPerNode, true);
+                    baseDistributed += compAmount;
+                    emit COMPRewardDistributed(taskId, node, compAmount);
+                    emit RewardDistributed(taskId, node, compAmount, true);
                 }
                 if (reputationRegistry != address(0)) {
                     try INodeReputation(reputationRegistry).recordResult(
-                        node, true, sent ? compRewardPerNode : 0
+                        node, true, sent ? compAmount : 0
                     ) {} catch {}
                 }
             } else {
@@ -652,9 +683,13 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
         }
 
         if (isCompTask) {
-            // Refund unused COMP (slots not filled) back to requester
-            uint256 totalCompPool = compRewardPerNode * requiredNodes;
-            uint256 compRemaining = totalCompPool > baseDistributed ? totalCompPool - baseDistributed : 0;
+            // #5 fix — release the task escrow, then refund unused COMP
+            // (unfilled slots + rounding remainder) back to the requester.
+            // Payout + refund always equals exactly what the task collected.
+            uint256 escrow = taskCompEscrow[taskId];
+            taskCompEscrow[taskId] = 0;
+            totalCompEscrow -= escrow;
+            uint256 compRemaining = escrow > baseDistributed ? escrow - baseDistributed : 0;
             if (compRemaining > 0) {
                 IERC20(tokenReward).transfer(requester, compRemaining);
             }
@@ -746,6 +781,20 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
 
         task.status = TaskStatus.Cancelled;
         activeTaskCount--;
+
+        // #5 fix — COMP tasks escrow COMP, not ETH: refund the COMP escrow.
+        // (Previously this refunded rewardPerNode * requiredNodes of ETH, which
+        // is 0 for COMP tasks, so disputed COMP escrow was locked forever.)
+        uint256 compEscrow = taskCompEscrow[taskId];
+        if (compEscrow > 0) {
+            taskCompEscrow[taskId] = 0;
+            totalCompEscrow -= compEscrow;
+            require(
+                IERC20(tokenReward).transfer(task.requester, compEscrow),
+                "COMP refund failed"
+            );
+            return;
+        }
 
         uint256 refund = task.rewardPerNode * task.requiredNodes;
         (bool success, ) = task.requester.call{value: refund}("");
@@ -1043,11 +1092,15 @@ contract TaskRegistryV2 is Ownable, ReentrancyGuard, Pausable {
         compDiscountBps = _discountBps;
     }
 
-    /// @notice Withdraw accumulated COMP discount balance to owner.
+    /// @notice Withdraw COMP balance not committed to pending tasks.
+    /// @dev #5 fix — previously this swept the entire COMP balance, including
+    ///      escrow for in-flight COMP tasks. Now only the surplus above
+    ///      totalCompEscrow is withdrawable.
     function withdrawCOMPBalance() external onlyOwner {
         uint256 bal = IERC20(tokenReward).balanceOf(address(this));
-        require(bal > 0, "No COMP balance");
-        require(IERC20(tokenReward).transfer(msg.sender, bal), "Transfer failed");
+        require(bal > totalCompEscrow, "No withdrawable COMP balance");
+        uint256 withdrawable = bal - totalCompEscrow;
+        require(IERC20(tokenReward).transfer(msg.sender, withdrawable), "Transfer failed");
     }
 
     // ============ View Helpers (used by WetLabOracle #147) ============
